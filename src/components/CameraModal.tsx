@@ -240,7 +240,14 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 badgeBg="bg-[#0f4c3a]/95"
               />
 
-              <div className="absolute top-2 right-3 px-2.5 py-1 rounded-full bg-black/55 text-white/95 text-[11px] font-medium backdrop-blur-xs">
+              <div
+                style={{
+                  top: isLandscape
+                    ? 'calc(env(safe-area-inset-top, 0px) + 8px)'
+                    : 'calc(env(safe-area-inset-right, 0px) + 8px)',
+                }}
+                className="absolute right-3 px-2.5 py-1 rounded-full bg-black/55 text-white/95 text-[11px] font-medium backdrop-blur-xs"
+              >
                 {isLandscape
                   ? '对齐上下两排引导框后拍照'
                   : '请横握手机（镜头朝左），对齐两排引导框'}
@@ -278,8 +285,16 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
         {/* Right-side shutter & controls rail */}
         <div
-          style={{ width: `${railSize}px` }}
-          className="h-full bg-black/80 border-l border-white/10 flex flex-col items-center justify-between py-5 px-2 pointer-events-auto"
+          style={{
+            width: `${railSize}px`,
+            paddingTop: isLandscape
+              ? 'calc(env(safe-area-inset-top, 0px) + 20px)'
+              : 'calc(env(safe-area-inset-right, 0px) + 20px)',
+            paddingBottom: isLandscape
+              ? 'calc(env(safe-area-inset-bottom, 0px) + 20px)'
+              : 'calc(env(safe-area-inset-left, 0px) + 20px)',
+          }}
+          className="h-full bg-black/80 border-l border-white/10 flex flex-col items-center justify-between px-2 pointer-events-auto"
         >
           <button
             type="button"

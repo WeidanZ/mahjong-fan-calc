@@ -50,8 +50,16 @@ export function App() {
   };
 
   return (
-    <div className="min-h-dvh bg-gradient-to-b from-[#0d2f24] via-[#123c2e] to-[#0a241b] text-[#1a1d1a] pb-8">
-      <div className="max-w-lg mx-auto px-3 pt-4 space-y-3">
+    <div
+      style={{
+        paddingTop: 'calc(env(safe-area-inset-top, 0px) + 16px)',
+        paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 32px)',
+        paddingLeft: 'env(safe-area-inset-left, 0px)',
+        paddingRight: 'env(safe-area-inset-right, 0px)',
+      }}
+      className="min-h-dvh bg-gradient-to-b from-[#0d2f24] via-[#123c2e] to-[#0a241b] text-[#1a1d1a]"
+    >
+      <div className="max-w-lg mx-auto px-3 pt-2 space-y-3">
         {/* Minimal header */}
         <header className="flex items-center justify-between px-1 text-white">
           <div className="flex items-center gap-2">

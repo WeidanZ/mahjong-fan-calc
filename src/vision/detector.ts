@@ -43,6 +43,16 @@ export interface DetectionResult {
 const MODEL_CACHE_NAME = 'mahjong-yolo-v1';
 
 let sessionPromise: Promise<ort.InferenceSession> | null = null;
+let inferenceChain: Promise<void> = Promise.resolve();
+
+function serializeInference<T>(fn: () => Promise<T>): Promise<T> {
+  const next = inferenceChain.then(fn, fn);
+  inferenceChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
 
 function getModelUrl(): string {
   return `${import.meta.env.BASE_URL}models/mahjong-yolon-best.onnx`;
@@ -155,23 +165,31 @@ async function runCropInference(
   origHeight: number;
 }> {
   const prep = canvasRegionToYoloTensor(canvas, crop);
-  const inputTensor = new ort.Tensor('float32', prep.tensor, [
-    1,
-    3,
-    MODEL_INPUT_SIZE,
-    MODEL_INPUT_SIZE,
-  ]);
-  const outputs = await session.run({ [session.inputNames[0]]: inputTensor });
-  const outTensor = outputs[session.outputNames[0]];
-  return {
-    data: outTensor.data as Float32Array,
-    dims: outTensor.dims,
-    scale: prep.scale,
-    padX: prep.padX,
-    padY: prep.padY,
-    origWidth: prep.origWidth,
-    origHeight: prep.origHeight,
-  };
+  return serializeInference(async () => {
+    const inputTensor = new ort.Tensor('float32', prep.tensor, [
+      1,
+      3,
+      MODEL_INPUT_SIZE,
+      MODEL_INPUT_SIZE,
+    ]);
+    let outTensor: ort.Tensor | undefined;
+    try {
+      const outputs = await session.run({ [session.inputNames[0]]: inputTensor });
+      outTensor = outputs[session.outputNames[0]];
+      return {
+        data: new Float32Array(outTensor.data as Float32Array),
+        dims: [...outTensor.dims],
+        scale: prep.scale,
+        padX: prep.padX,
+        padY: prep.padY,
+        origWidth: prep.origWidth,
+        origHeight: prep.origHeight,
+      };
+    } finally {
+      inputTensor.dispose?.();
+      outTensor?.dispose?.();
+    }
+  });
 }
 
 /**
@@ -213,9 +231,10 @@ async function runTiledStripInference(
     },
   ];
 
-  const rawRuns = await Promise.all(
-    sliceDefs.map((s) => runCropInference(session, canvas, s.rect))
-  );
+  const rawRuns: Array<Awaited<ReturnType<typeof runCropInference>>> = [];
+  for (const s of sliceDefs) {
+    rawRuns.push(await runCropInference(session, canvas, s.rect));
+  }
 
   const decodeAtThreshold = (thresh: number): Detection[] => {
     const slices: TiledSliceResult[] = rawRuns.map((run, idx) => ({
