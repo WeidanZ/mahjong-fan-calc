@@ -41,6 +41,10 @@ export function App() {
     setMelds(res.suggestedMelds);
     setConcealed(res.suggestedHand);
     setWinIndex(res.suggestedWinIndex);
+    setContext((prev) => ({
+      ...prev,
+      flowerCount: res.detectedFlowerCount,
+    }));
   };
 
   const handleClearAll = () => {

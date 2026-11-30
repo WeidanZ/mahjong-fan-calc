@@ -1,5 +1,5 @@
 import { TileId } from '../engine/types';
-import { YOLO_CLASS_NAMES, classIdToTileId } from './labels';
+import { YOLO_CLASS_NAMES, classIdToTileId, isFlowerClassId } from './labels';
 import { MODEL_INPUT_SIZE } from './preprocess';
 
 export interface Detection {
@@ -7,6 +7,12 @@ export interface Detection {
   className: string;
   confidence: number;
   /** [x1, y1, x2, y2] in image pixel coordinates */
+  bbox: [number, number, number, number];
+}
+
+export interface FlowerDetection {
+  className: string;
+  confidence: number;
   bbox: [number, number, number, number];
 }
 
@@ -49,12 +55,12 @@ export function computeIoU(
  * Class-agnostic Non-Maximum Suppression.
  * Each physical tile should produce at most one winning prediction box.
  */
-export function classAgnosticNms(
-  detections: Detection[],
+export function classAgnosticNms<T extends { confidence: number; bbox: [number, number, number, number] }>(
+  detections: T[],
   iouThreshold = 0.45
-): Detection[] {
+): T[] {
   const sorted = detections.slice().sort((a, b) => b.confidence - a.confidence);
-  const kept: Detection[] = [];
+  const kept: T[] = [];
 
   for (const det of sorted) {
     let suppressed = false;
@@ -161,9 +167,7 @@ export function mergeTiledDetections(
 }
 
 /**
- * Heuristic to locate the winning tile index in visually sorted detections:
- * If the rightmost tile has a horizontal gap > 0.6 * medianWidth from its left neighbor,
- * select it as the winning tile; otherwise default to the last tile.
+ * Heuristic to locate the winning tile index in visually sorted detections.
  */
 export function inferWinningTileIndex(sortedDetections: Detection[]): number {
   if (sortedDetections.length === 0) return -1;
@@ -182,13 +186,14 @@ export function inferWinningTileIndex(sortedDetections: Detection[]): number {
 }
 
 /**
- * Parse YOLOv11 output tensor [1, 4 + nc, numAnchors] (channels-first).
+ * Parse YOLOv11 output tensor [1, 4 + nc, numAnchors] (channels-first),
+ * returning both standard hand tiles and detected flower/season bonus tiles.
  */
-export function parseYoloOutput(
+export function parseYoloOutputWithFlowers(
   outputData: Float32Array,
   dims: readonly number[],
   params: PostprocessParams
-): Detection[] {
+): { tiles: Detection[]; flowers: FlowerDetection[] } {
   const numClasses = YOLO_CLASS_NAMES.length;
   const expectedChannels = 4 + numClasses;
   if (dims.length !== 3 || dims[0] !== 1 || dims[1] !== expectedChannels) {
@@ -198,11 +203,15 @@ export function parseYoloOutput(
   }
 
   const numAnchors = dims[2];
-  const confThreshold = params.confThreshold ?? 0.35;
+  const confThreshold = params.confThreshold ?? 0.3;
   const iouThreshold = params.iouThreshold ?? 0.45;
   const { scale, padX, padY, origWidth, origHeight } = params;
 
-  const raw: Detection[] = [];
+  type RawBox =
+    | { kind: 'tile'; tileId: TileId; className: string; confidence: number; bbox: [number, number, number, number] }
+    | { kind: 'flower'; className: string; confidence: number; bbox: [number, number, number, number] };
+
+  const raw: RawBox[] = [];
 
   for (let a = 0; a < numAnchors; a++) {
     let bestClass = -1;
@@ -215,9 +224,6 @@ export function parseYoloOutput(
       }
     }
     if (bestClass === -1) continue;
-
-    const tileId = classIdToTileId(bestClass);
-    if (tileId === null) continue;
 
     const cx = outputData[0 * numAnchors + a];
     const cy = outputData[1 * numAnchors + a];
@@ -236,14 +242,53 @@ export function parseYoloOutput(
 
     if (x2 <= x1 || y2 <= y1) continue;
 
-    raw.push({
-      tileId,
-      className: YOLO_CLASS_NAMES[bestClass],
-      confidence: bestScore,
-      bbox: [x1, y1, x2, y2],
-    });
+    if (isFlowerClassId(bestClass)) {
+      raw.push({
+        kind: 'flower',
+        className: YOLO_CLASS_NAMES[bestClass],
+        confidence: bestScore,
+        bbox: [x1, y1, x2, y2],
+      });
+    } else {
+      const tileId = classIdToTileId(bestClass);
+      if (tileId === null) continue;
+      raw.push({
+        kind: 'tile',
+        tileId,
+        className: YOLO_CLASS_NAMES[bestClass],
+        confidence: bestScore,
+        bbox: [x1, y1, x2, y2],
+      });
+    }
   }
 
   const nmsed = classAgnosticNms(raw, iouThreshold);
-  return sortDetectionsVisually(nmsed);
+  const tiles: Detection[] = [];
+  const flowers: FlowerDetection[] = [];
+  for (const item of nmsed) {
+    if (item.kind === 'tile') {
+      tiles.push({
+        tileId: item.tileId,
+        className: item.className,
+        confidence: item.confidence,
+        bbox: item.bbox,
+      });
+    } else {
+      flowers.push({
+        className: item.className,
+        confidence: item.confidence,
+        bbox: item.bbox,
+      });
+    }
+  }
+
+  return { tiles: sortDetectionsVisually(tiles), flowers };
+}
+
+export function parseYoloOutput(
+  outputData: Float32Array,
+  dims: readonly number[],
+  params: PostprocessParams
+): Detection[] {
+  return parseYoloOutputWithFlowers(outputData, dims, params).tiles;
 }

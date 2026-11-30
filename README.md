@@ -17,4 +17,4 @@ npm run build
 
 ## 开源致谢
 
-- 麻将牌识别模型来自 [nikmomo/Mahjong-YOLO](https://github.com/nikmomo/Mahjong-YOLO)（MIT License）。
+- 麻将牌识别模型来自 [mikemazzetti/mahjong-ar](https://github.com/mikemazzetti/mahjong-ar)（`web/public/models/tiles.onnx`）。
