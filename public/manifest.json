@@ -1,0 +1,17 @@
+{
+  "name": "国标麻将算番",
+  "short_name": "麻将算番",
+  "description": "拍照识别麻将牌型，离线计算国标麻将81番",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0d2f24",
+  "theme_color": "#0f3d2e",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
