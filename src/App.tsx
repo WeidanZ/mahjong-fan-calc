@@ -38,7 +38,7 @@ export function App() {
   }, [concealed, melds, winIndex, context]);
 
   const handleRecognized = (res: DetectionResult) => {
-    setMelds([]);
+    setMelds(res.suggestedMelds);
     setConcealed(res.suggestedHand);
     setWinIndex(res.suggestedWinIndex);
   };

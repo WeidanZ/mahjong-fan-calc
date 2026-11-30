@@ -6,7 +6,7 @@ export interface Detection {
   tileId: TileId;
   className: string;
   confidence: number;
-  /** [x1, y1, x2, y2] in original image pixel coordinates */
+  /** [x1, y1, x2, y2] in image pixel coordinates */
   bbox: [number, number, number, number];
 }
 
@@ -18,6 +18,15 @@ export interface PostprocessParams {
   origHeight: number;
   confThreshold?: number;
   iouThreshold?: number;
+}
+
+export interface TiledSliceResult {
+  detections: Detection[];
+  offsetX: number;
+  offsetY: number;
+  sliceWidth: number;
+  dropLeftEdge: boolean;
+  dropRightEdge: boolean;
 }
 
 export function computeIoU(
@@ -92,7 +101,6 @@ export function sortDetectionsVisually(detections: Detection[]): Detection[] {
     return withCenter.sort((a, b) => a.cx - b.cx).map((x) => x.det);
   }
 
-  // Cluster into rows sorted top-to-bottom
   const byY = withCenter.slice().sort((a, b) => a.cy - b.cy);
   const rows: Array<typeof withCenter> = [];
   for (const item of byY) {
@@ -116,6 +124,40 @@ export function sortDetectionsVisually(detections: Detection[]): Detection[] {
     for (const item of row) ordered.push(item.det);
   }
   return ordered;
+}
+
+/**
+ * Merge detections from overlapping horizontal tiled slices back into full-image coordinates.
+ * Drops partial boxes clipped at interior slice borders before deduplicating via class-agnostic NMS.
+ */
+export function mergeTiledDetections(
+  slices: TiledSliceResult[],
+  iouThreshold = 0.45
+): Detection[] {
+  const edgeMargin = 4;
+  const merged: Detection[] = [];
+
+  for (const slice of slices) {
+    for (const det of slice.detections) {
+      const [x1, y1, x2, y2] = det.bbox;
+      if (slice.dropLeftEdge && x1 < edgeMargin) continue;
+      if (slice.dropRightEdge && x2 > slice.sliceWidth - edgeMargin) continue;
+
+      merged.push({
+        tileId: det.tileId,
+        className: det.className,
+        confidence: det.confidence,
+        bbox: [
+          x1 + slice.offsetX,
+          y1 + slice.offsetY,
+          x2 + slice.offsetX,
+          y2 + slice.offsetY,
+        ],
+      });
+    }
+  }
+
+  return sortDetectionsVisually(classAgnosticNms(merged, iouThreshold));
 }
 
 /**
@@ -163,7 +205,6 @@ export function parseYoloOutput(
   const raw: Detection[] = [];
 
   for (let a = 0; a < numAnchors; a++) {
-    // Find highest class probability for anchor `a`
     let bestClass = -1;
     let bestScore = confThreshold;
     for (let c = 0; c < numClasses; c++) {

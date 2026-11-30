@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { codeToTile } from '../../engine/types';
+import { computeObjectCoverCrop } from '../guideBoxes';
 import { YOLO_CLASS_NAMES, classIdToTileId } from '../labels';
 import {
   Detection,
   classAgnosticNms,
   inferWinningTileIndex,
+  mergeTiledDetections,
   parseYoloOutput,
   sortDetectionsVisually,
 } from '../postprocess';
@@ -127,5 +129,66 @@ describe('Vision Labels, Preprocess & Postprocess', () => {
     ]);
     expect(nms).toHaveLength(1);
     expect(nms[0].className).toBe('2m');
+  });
+
+  it('merges overlapping tiled slices, drops clipped edge boxes, and deduplicates', () => {
+    const makeDet = (
+      x1: number,
+      x2: number,
+      code: string,
+      conf: number
+    ): Detection => ({
+      tileId: codeToTile(code),
+      className: code,
+      confidence: conf,
+      bbox: [x1, 10, x2, 70],
+    });
+
+    const merged = mergeTiledDetections([
+      {
+        offsetX: 0,
+        offsetY: 100,
+        sliceWidth: 600,
+        dropLeftEdge: false,
+        dropRightEdge: true,
+        detections: [
+          makeDet(40, 80, '1m', 0.9),
+          makeDet(420, 460, '5p', 0.75), // overlaps with right slice
+          makeDet(580, 599, '9s', 0.88), // clipped at right interior edge -> dropped
+        ],
+      },
+      {
+        offsetX: 400,
+        offsetY: 100,
+        sliceWidth: 600,
+        dropLeftEdge: true,
+        dropRightEdge: false,
+        detections: [
+          makeDet(1, 30, '1m', 0.8), // clipped at left interior edge -> dropped
+          makeDet(20, 60, '5p', 0.92), // higher conf at x=420..460 -> wins NMS
+          makeDet(180, 220, '9s', 0.91), // full tile at x=580..620
+        ],
+      },
+    ]);
+
+    expect(merged.map((d) => d.className)).toEqual(['1m', '5p', '9s']);
+    expect(merged[1].confidence).toBeCloseTo(0.92);
+    expect(merged[0].bbox[1]).toBe(110);
+  });
+
+  it('computes object-cover crops accurately for wider and taller sources', () => {
+    // 1920x1080 (16:9) inside 800x600 (4:3) -> wider source, crop left/right
+    const wider = computeObjectCoverCrop(1920, 1080, 800, 600);
+    expect(wider.sh).toBe(1080);
+    expect(wider.sw).toBeCloseTo(1440);
+    expect(wider.sx).toBeCloseTo(240);
+    expect(wider.sy).toBe(0);
+
+    // 1080x1920 (9:16) inside 400x500 (4:5) -> taller source, crop top/bottom
+    const taller = computeObjectCoverCrop(1080, 1920, 400, 500);
+    expect(taller.sw).toBe(1080);
+    expect(taller.sh).toBeCloseTo(1350);
+    expect(taller.sx).toBe(0);
+    expect(taller.sy).toBeCloseTo(285);
   });
 });
