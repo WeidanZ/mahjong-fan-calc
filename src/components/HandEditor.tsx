@@ -46,6 +46,7 @@ export const HandEditor: React.FC<HandEditorProps> = ({
   onClearAll,
 }) => {
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
+  const [selectedMeldIdx, setSelectedMeldIdx] = useState<number | null>(null);
   const [pickerMode, setPickerMode] = useState<
     null | 'add_tile' | 'replace_tile' | { addMeld: MeldType }
   >(null);
@@ -327,6 +328,20 @@ export const HandEditor: React.FC<HandEditorProps> = ({
     </button>
   );
 
+  const handleMeldTypeSwitch = (mIdx: number, nextType: 'pung' | 'kong_exposed' | 'kong_concealed') => {
+    const target = melds[mIdx];
+    if (!target || target.type === 'chow') return;
+    const baseTile = target.tiles[0];
+    const nextTiles =
+      nextType === 'pung'
+        ? [baseTile, baseTile, baseTile]
+        : [baseTile, baseTile, baseTile, baseTile];
+    const nextMelds = melds.map((m, i) =>
+      i === mIdx ? { type: nextType, tiles: nextTiles } : m
+    );
+    onChangeMelds(nextMelds);
+  };
+
   return (
     <section className="rounded-2xl bg-white/95 shadow-sm border border-[#e6e1d3] p-3.5 space-y-3">
       {/* Header */}
@@ -350,6 +365,7 @@ export const HandEditor: React.FC<HandEditorProps> = ({
               type="button"
               onClick={() => {
                 setSelectedIdx(null);
+                setSelectedMeldIdx(null);
                 setPickerMode((prev) =>
                   prev && typeof prev === 'object' ? null : { addMeld: 'pung' }
                 );
@@ -364,6 +380,7 @@ export const HandEditor: React.FC<HandEditorProps> = ({
               type="button"
               onClick={() => {
                 setSelectedIdx(null);
+                setSelectedMeldIdx(null);
                 setPickerMode(null);
                 setInsertIndex(0);
                 onClearAll();
@@ -376,37 +393,109 @@ export const HandEditor: React.FC<HandEditorProps> = ({
         </div>
       </div>
 
-      {/* Melds row */}
-      {melds.length > 0 && (
-        <div className="flex flex-wrap gap-2 pb-1 border-b border-[#ece7da]">
-          {melds.map((meld, mIdx) => (
-            <div
-              key={mIdx}
-              className="inline-flex items-center gap-1 bg-[#f6f3ea] border border-[#e3dccb] rounded-xl px-2 py-1.5"
-            >
-              <span className="text-[10px] font-bold text-[#0f4c3a] mr-0.5">
-                {MELD_LABELS[meld.type]}
-              </span>
-              <div className="flex gap-0.5">
-                {meld.tiles.map((t, tIdx) => (
-                  <MahjongTile key={tIdx} tileId={t} size="xs" />
-                ))}
-              </div>
+      {/* Explicit Melds zone (上排副露) */}
+      <div className="rounded-xl bg-[#faf7ef] border border-[#ebe4d3] px-2.5 py-2 space-y-2">
+        <div className="flex items-center justify-between text-[11px]">
+          <span className="font-semibold text-[#8a5a14]">
+            {melds.length > 0
+              ? `副露区（吃/碰/杠 · ${melds.length} 组）`
+              : '副露区（吃/碰/杠）：无'}
+          </span>
+          {melds.length > 0 && (
+            <span className="text-[#8d9690]">点击副露可改碰/明暗杠</span>
+          )}
+        </div>
+
+        {melds.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {melds.map((meld, mIdx) => {
+              const isSelected = selectedMeldIdx === mIdx;
+              return (
+                <div
+                  key={mIdx}
+                  onClick={() =>
+                    setSelectedMeldIdx((prev) => (prev === mIdx ? null : mIdx))
+                  }
+                  className={`inline-flex items-center gap-1 rounded-xl px-2 py-1.5 border transition cursor-pointer ${
+                    isSelected
+                      ? 'bg-amber-50 border-amber-400 ring-1 ring-amber-300'
+                      : 'bg-white border-[#e3dccb]'
+                  }`}
+                >
+                  <span className="text-[10px] font-bold text-[#0f4c3a] mr-0.5">
+                    {MELD_LABELS[meld.type]}
+                  </span>
+                  <div className="flex gap-0.5">
+                    {meld.tiles.map((t, tIdx) => (
+                      <MahjongTile key={tIdx} tileId={t} size="xs" />
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="删除副露"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const next = melds.filter((_, i) => i !== mIdx);
+                      setSelectedMeldIdx(null);
+                      onChangeMelds(next);
+                    }}
+                    className="ml-1 w-4 h-4 rounded-full bg-[#dfd8c6] hover:bg-red-500 hover:text-white text-[10px] font-bold flex items-center justify-center cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {selectedMeldIdx !== null && melds[selectedMeldIdx] && (
+          <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#e8e0ce] text-xs">
+            <span className="font-medium text-[#55615a]">
+              调整第 {selectedMeldIdx + 1} 组副露：
+            </span>
+            <div className="flex items-center gap-1.5">
+              {melds[selectedMeldIdx].type !== 'chow' && (
+                <>
+                  {(['pung', 'kong_exposed', 'kong_concealed'] as const).map((t) => {
+                    const m = melds[selectedMeldIdx];
+                    const canUpgradeToKong =
+                      t === 'pung' ||
+                      m.tiles.length === 4 ||
+                      tileCounts[m.tiles[0]] < 4;
+                    return (
+                      <button
+                        key={t}
+                        type="button"
+                        disabled={!canUpgradeToKong}
+                        onClick={() => handleMeldTypeSwitch(selectedMeldIdx, t)}
+                        className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer disabled:opacity-40 ${
+                          m.type === t
+                            ? 'bg-[#0f4c3a] text-white'
+                            : 'bg-white border border-[#ddd5c2] text-[#2a332e]'
+                        }`}
+                      >
+                        {MELD_LABELS[t]}
+                      </button>
+                    );
+                  })}
+                </>
+              )}
               <button
                 type="button"
-                aria-label="删除副露"
                 onClick={() => {
-                  const next = melds.filter((_, i) => i !== mIdx);
+                  const next = melds.filter((_, i) => i !== selectedMeldIdx);
+                  setSelectedMeldIdx(null);
                   onChangeMelds(next);
                 }}
-                className="ml-1 w-4 h-4 rounded-full bg-[#dfd8c6] hover:bg-red-500 hover:text-white text-[10px] font-bold flex items-center justify-center cursor-pointer"
+                className="px-2 py-0.5 rounded-md bg-white border border-red-200 text-red-600 font-semibold cursor-pointer"
               >
-                ×
+                删除
               </button>
             </div>
-          ))}
-        </div>
-      )}
+          </div>
+        )}
+      </div>
 
       {/* Concealed hand tiles with draggable + 加牌 slot */}
       <div

@@ -1,4 +1,4 @@
-import { Meld, TileId, isHonor, tileSuitIndex } from '../engine/types';
+import { Meld, TileId, isHonor, tileRank, tileSuitIndex } from '../engine/types';
 import { Detection } from './postprocess';
 
 export interface ParsedMeldsResult {
@@ -29,9 +29,96 @@ function isConsecutiveChow(tiles: TileId[]): TileId[] | null {
 }
 
 /**
+ * Recover a single meld from a small isolated cluster (size 2, 3, or 4)
+ * when at most one tile was missed or misclassified inside the top melds guide box.
+ */
+function tryFuzzyClusterMeld(cluster: Detection[]): Meld | null {
+  const n = cluster.length;
+
+  if (n === 4) {
+    const counts = new Map<TileId, number>();
+    for (const d of cluster) {
+      counts.set(d.tileId, (counts.get(d.tileId) ?? 0) + 1);
+    }
+    for (const [t, cnt] of counts.entries()) {
+      if (cnt >= 3) {
+        return { type: 'kong_exposed', tiles: [t, t, t, t] };
+      }
+    }
+    return null;
+  }
+
+  if (n === 3) {
+    const counts = new Map<TileId, number>();
+    for (const d of cluster) {
+      counts.set(d.tileId, (counts.get(d.tileId) ?? 0) + 1);
+    }
+    for (const [t, cnt] of counts.entries()) {
+      if (cnt >= 2) {
+        return { type: 'pung', tiles: [t, t, t] };
+      }
+    }
+
+    // Check any pair of non-honor same-suit tiles that imply a chow
+    const pairs: [number, number][] = [
+      [0, 1],
+      [0, 2],
+      [1, 2],
+    ];
+    for (const [a, b] of pairs) {
+      const ta = cluster[a].tileId;
+      const tb = cluster[b].tileId;
+      if (isHonor(ta) || isHonor(tb) || tileSuitIndex(ta) !== tileSuitIndex(tb)) {
+        continue;
+      }
+      const low = Math.min(ta, tb);
+      const high = Math.max(ta, tb);
+      if (high - low === 2) {
+        return { type: 'chow', tiles: [low, low + 1, high] };
+      }
+      if (high - low === 1) {
+        const other = [0, 1, 2].find((k) => k !== a && k !== b)!;
+        if (other < Math.min(a, b) && tileRank(low) > 1) {
+          return { type: 'chow', tiles: [low - 1, low, high] };
+        }
+        if (tileRank(high) < 9) {
+          return { type: 'chow', tiles: [low, high, high + 1] };
+        }
+        return { type: 'chow', tiles: [low - 1, low, high] };
+      }
+    }
+    return null;
+  }
+
+  if (n === 2) {
+    const t0 = cluster[0].tileId;
+    const t1 = cluster[1].tileId;
+    if (t0 === t1) {
+      return { type: 'pung', tiles: [t0, t0, t0] };
+    }
+    if (!isHonor(t0) && !isHonor(t1) && tileSuitIndex(t0) === tileSuitIndex(t1)) {
+      const low = Math.min(t0, t1);
+      const high = Math.max(t0, t1);
+      if (high - low === 2) {
+        return { type: 'chow', tiles: [low, low + 1, high] };
+      }
+      if (high - low === 1) {
+        if (tileRank(high) < 9) {
+          return { type: 'chow', tiles: [low, high, high + 1] };
+        }
+        return { type: 'chow', tiles: [low - 1, low, high] };
+      }
+    }
+    return null;
+  }
+
+  return null;
+}
+
+/**
  * Group top-guide-box detections left-to-right into melds (吃/碰/杠).
- * Splits into spatial clusters when horizontal gap exceeds 0.38 * medianWidth,
- * then greedily matches kongs (4 identical), pungs (3 identical), and chows (3 consecutive).
+ * Splits into spatial clusters when horizontal gap exceeds 0.35 * medianWidth,
+ * matches exact kongs/pungs/chows first, then recovers isolated clusters with 1 missed/misread tile.
  */
 export function parseDetectedMelds(detections: Detection[]): ParsedMeldsResult {
   if (detections.length === 0) {
@@ -48,7 +135,7 @@ export function parseDetectedMelds(detections: Detection[]): ParsedMeldsResult {
     1,
     median(sorted.map((d) => d.bbox[2] - d.bbox[0]))
   );
-  const gapThreshold = 0.38 * medW;
+  const gapThreshold = 0.35 * medW;
 
   const clusters: Detection[][] = [[sorted[0]]];
   for (let i = 1; i < sorted.length; i++) {
@@ -67,6 +154,8 @@ export function parseDetectedMelds(detections: Detection[]): ParsedMeldsResult {
 
   for (const cluster of clusters) {
     let i = 0;
+    const leftover: Detection[] = [];
+
     while (i < cluster.length) {
       if (melds.length >= 4) {
         ungroupedTiles.push(cluster[i].tileId);
@@ -74,7 +163,7 @@ export function parseDetectedMelds(detections: Detection[]): ParsedMeldsResult {
         continue;
       }
 
-      // 1. Kong (4 identical tiles)
+      // 1. Exact Kong (4 identical tiles)
       if (
         i + 3 < cluster.length &&
         cluster[i].tileId === cluster[i + 1].tileId &&
@@ -87,7 +176,7 @@ export function parseDetectedMelds(detections: Detection[]): ParsedMeldsResult {
         continue;
       }
 
-      // 2. Pung (3 identical tiles)
+      // 2. Exact Pung (3 identical tiles)
       if (
         i + 2 < cluster.length &&
         cluster[i].tileId === cluster[i + 1].tileId &&
@@ -99,7 +188,7 @@ export function parseDetectedMelds(detections: Detection[]): ParsedMeldsResult {
         continue;
       }
 
-      // 3. Chow (3 consecutive suit tiles)
+      // 3. Exact Chow (3 consecutive suit tiles)
       if (i + 2 < cluster.length) {
         const chowTiles = isConsecutiveChow([
           cluster[i].tileId,
@@ -113,9 +202,26 @@ export function parseDetectedMelds(detections: Detection[]): ParsedMeldsResult {
         }
       }
 
-      // Unmatched tile
-      ungroupedTiles.push(cluster[i].tileId);
+      leftover.push(cluster[i]);
       i++;
+    }
+
+    // Attempt 1-error fuzzy recovery when the entire cluster failed exact matching
+    if (
+      leftover.length === cluster.length &&
+      leftover.length >= 2 &&
+      leftover.length <= 4 &&
+      melds.length < 4
+    ) {
+      const recovered = tryFuzzyClusterMeld(leftover);
+      if (recovered) {
+        melds.push(recovered);
+        continue;
+      }
+    }
+
+    for (const d of leftover) {
+      ungroupedTiles.push(d.tileId);
     }
   }
 

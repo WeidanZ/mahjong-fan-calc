@@ -193,17 +193,15 @@ async function runCropInference(
 }
 
 /**
- * Run YOLOv11n on a horizontal strip using 2 overlapping slices (left 60%, right 60%)
- * so each tile receives ~2x pixel resolution inside the 640x640 model input.
+ * Run YOLOv11n on a horizontal strip using overlapping slices
+ * (3 slices when wide strip paddedW/paddedH > 2.2, else 2 slices)
+ * so each tile receives higher pixel resolution inside the 640x640 model input.
  */
-async function runTiledStripInference(
+async function prepareTiledStripDecoder(
   session: ort.InferenceSession,
   canvas: HTMLCanvasElement,
-  stripRect: PixelRect,
-  confThreshold: number,
-  allowRetryThreshold?: number,
-  expectedCount?: number
-): Promise<Detection[]> {
+  stripRect: PixelRect
+): Promise<(thresh: number) => Detection[]> {
   // Pad slightly around the guide box so edge tiles aren't clipped
   const padX = Math.round(stripRect.w * 0.02);
   const padY = Math.round(stripRect.h * 0.06);
@@ -214,29 +212,63 @@ async function runTiledStripInference(
   const paddedW = Math.max(1, x1 - x0);
   const paddedH = Math.max(1, y1 - y0);
 
-  const leftSliceW = Math.max(1, Math.round(paddedW * 0.6));
-  const rightSliceX = x0 + Math.floor(paddedW * 0.4);
-  const rightSliceW = Math.max(1, x1 - rightSliceX);
-
-  const sliceDefs = [
-    {
-      rect: { x: x0, y: y0, w: leftSliceW, h: paddedH },
-      dropLeftEdge: false,
-      dropRightEdge: true,
-    },
-    {
-      rect: { x: rightSliceX, y: y0, w: rightSliceW, h: paddedH },
-      dropLeftEdge: true,
-      dropRightEdge: false,
-    },
-  ];
+  const sliceDefs: Array<{
+    rect: PixelRect;
+    dropLeftEdge: boolean;
+    dropRightEdge: boolean;
+  }> =
+    paddedW / paddedH > 2.2
+      ? [
+          {
+            rect: { x: x0, y: y0, w: Math.max(1, Math.round(paddedW * 0.44)), h: paddedH },
+            dropLeftEdge: false,
+            dropRightEdge: true,
+          },
+          {
+            rect: {
+              x: x0 + Math.floor(paddedW * 0.28),
+              y: y0,
+              w: Math.max(1, Math.round(paddedW * 0.44)),
+              h: paddedH,
+            },
+            dropLeftEdge: true,
+            dropRightEdge: true,
+          },
+          {
+            rect: {
+              x: x0 + Math.floor(paddedW * 0.56),
+              y: y0,
+              w: Math.max(1, x1 - (x0 + Math.floor(paddedW * 0.56))),
+              h: paddedH,
+            },
+            dropLeftEdge: true,
+            dropRightEdge: false,
+          },
+        ]
+      : [
+          {
+            rect: { x: x0, y: y0, w: Math.max(1, Math.round(paddedW * 0.6)), h: paddedH },
+            dropLeftEdge: false,
+            dropRightEdge: true,
+          },
+          {
+            rect: {
+              x: x0 + Math.floor(paddedW * 0.4),
+              y: y0,
+              w: Math.max(1, x1 - (x0 + Math.floor(paddedW * 0.4))),
+              h: paddedH,
+            },
+            dropLeftEdge: true,
+            dropRightEdge: false,
+          },
+        ];
 
   const rawRuns: Array<Awaited<ReturnType<typeof runCropInference>>> = [];
   for (const s of sliceDefs) {
     rawRuns.push(await runCropInference(session, canvas, s.rect));
   }
 
-  const decodeAtThreshold = (thresh: number): Detection[] => {
+  return (thresh: number): Detection[] => {
     const slices: TiledSliceResult[] = rawRuns.map((run, idx) => ({
       detections: parseYoloOutput(run.data, run.dims, {
         scale: run.scale,
@@ -255,7 +287,6 @@ async function runTiledStripInference(
     }));
 
     const merged = mergeTiledDetections(slices, 0.45);
-    // Filter to detections whose centers lie inside the guide box (with small margin)
     const tolX = stripRect.w * 0.02;
     const tolY = stripRect.h * 0.08;
     const inside = merged.filter((d) => {
@@ -270,7 +301,21 @@ async function runTiledStripInference(
     });
     return sortDetectionsVisually(classAgnosticNms(inside, 0.45));
   };
+}
 
+async function runTiledStripInference(
+  session: ort.InferenceSession,
+  canvas: HTMLCanvasElement,
+  stripRect: PixelRect,
+  confThreshold: number,
+  allowRetryThreshold?: number,
+  expectedCount?: number
+): Promise<Detection[]> {
+  const decodeAtThreshold = await prepareTiledStripDecoder(
+    session,
+    canvas,
+    stripRect
+  );
   let detections = decodeAtThreshold(confThreshold);
   if (
     allowRetryThreshold !== undefined &&
@@ -298,23 +343,53 @@ export async function detectGuidedMahjongCanvas(
   const meldsRect = boxToPixelRect(MELDS_GUIDE_BOX, w, h);
   const handRect = boxToPixelRect(HAND_GUIDE_BOX, w, h);
 
-  // Keep melds threshold at 0.35 so an empty top felt zone doesn't hallucinate phantom melds
-  const meldDetections = await runTiledStripInference(
-    session,
-    canvas,
-    meldsRect,
-    0.35
-  );
-  const { melds: suggestedMelds, ungroupedTiles } =
-    parseDetectedMelds(meldDetections);
+  // Quick 1-pass check on top melds box so an empty table felt doesn't waste slices or hallucinate melds
+  const quickMeldRun = await runCropInference(session, canvas, meldsRect);
+  const quickMeldHits = parseYoloOutput(quickMeldRun.data, quickMeldRun.dims, {
+    scale: quickMeldRun.scale,
+    padX: quickMeldRun.padX,
+    padY: quickMeldRun.padY,
+    origWidth: quickMeldRun.origWidth,
+    origHeight: quickMeldRun.origHeight,
+    confThreshold: 0.24,
+    iouThreshold: 0.45,
+  });
+
+  let meldDetections: Detection[] = [];
+  let suggestedMelds: Meld[] = [];
+  let ungroupedTiles: TileId[] = [];
+
+  if (quickMeldHits.length > 0) {
+    const decodeMelds = await prepareTiledStripDecoder(session, canvas, meldsRect);
+    const highDets = decodeMelds(0.32);
+    const highParsed = parseDetectedMelds(highDets);
+
+    meldDetections = highDets;
+    suggestedMelds = highParsed.melds;
+    ungroupedTiles = highParsed.ungroupedTiles;
+
+    if (highParsed.ungroupedTiles.length > 0 || highDets.length < 3) {
+      const lowDets = decodeMelds(0.22);
+      const lowParsed = parseDetectedMelds(lowDets);
+      if (
+        lowParsed.melds.length > highParsed.melds.length ||
+        (lowParsed.melds.length === highParsed.melds.length &&
+          lowParsed.ungroupedTiles.length < highParsed.ungroupedTiles.length)
+      ) {
+        meldDetections = lowDets;
+        suggestedMelds = lowParsed.melds;
+        ungroupedTiles = lowParsed.ungroupedTiles;
+      }
+    }
+  }
 
   const expectedConcealed = Math.max(2, 14 - suggestedMelds.length * 3);
   const rawHandDetections = await runTiledStripInference(
     session,
     canvas,
     handRect,
-    0.35,
-    0.25,
+    0.32,
+    0.22,
     expectedConcealed
   );
 

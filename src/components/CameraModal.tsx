@@ -12,6 +12,15 @@ interface CameraModalProps {
   onClose: () => void;
 }
 
+interface TorchTrackCapabilities extends MediaTrackCapabilities {
+  torch?: boolean;
+}
+
+interface TorchConstraintSet extends MediaTrackConstraintSet {
+  torch?: boolean;
+  focusMode?: string;
+}
+
 function GuideBoxOverlay({
   box,
   label,
@@ -52,6 +61,8 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const [capturing, setCapturing] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+  const [torchNotice, setTorchNotice] = useState<string | null>(null);
 
   const [viewport, setViewport] = useState(() => ({
     w: typeof window !== 'undefined' ? window.innerWidth : 800,
@@ -99,6 +110,14 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           return;
         }
         streamRef.current = stream;
+        const track = stream.getVideoTracks()[0];
+        if (track?.applyConstraints) {
+          track
+            .applyConstraints({
+              advanced: [{ focusMode: 'continuous' } as TorchConstraintSet],
+            })
+            .catch(() => {});
+        }
         const video = videoRef.current;
         if (video) {
           video.srcObject = stream;
@@ -114,7 +133,15 @@ export const CameraModal: React.FC<CameraModalProps> = ({
 
     return () => {
       cancelled = true;
-      streamRef.current?.getTracks().forEach((t) => t.stop());
+      const tracks = streamRef.current?.getTracks() ?? [];
+      for (const t of tracks) {
+        if (t.kind === 'video' && 'applyConstraints' in t) {
+          (t as MediaStreamTrack)
+            .applyConstraints({ advanced: [{ torch: false } as TorchConstraintSet] })
+            .catch(() => {});
+        }
+        t.stop();
+      }
       streamRef.current = null;
       try {
         orientation?.unlock?.();
@@ -123,6 +150,32 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       }
     };
   }, []);
+
+  const showTorchNotice = (msg: string) => {
+    setTorchNotice(msg);
+    setTimeout(() => {
+      setTorchNotice((prev) => (prev === msg ? null : prev));
+    }, 2500);
+  };
+
+  const handleToggleTorch = async () => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    const caps = (track.getCapabilities?.() ?? {}) as TorchTrackCapabilities;
+    if (caps.torch === false || (!('torch' in caps) && typeof track.getCapabilities === 'function')) {
+      showTorchNotice('当前浏览器不支持网页闪光灯');
+      return;
+    }
+    const next = !torchOn;
+    try {
+      await track.applyConstraints({
+        advanced: [{ torch: next } as TorchConstraintSet],
+      });
+      setTorchOn(next);
+    } catch {
+      showTorchNotice('当前设备或浏览器不支持控制闪光灯');
+    }
+  };
 
   const isLandscape = viewport.w >= viewport.h;
   const railSize = 92; // px width of shutter rail in landscape
@@ -252,6 +305,12 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                   ? '对齐上下两排引导框后拍照'
                   : '请横握手机（镜头朝左），对齐两排引导框'}
               </div>
+
+              {torchNotice && (
+                <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full bg-black/75 text-amber-200 text-xs font-medium shadow">
+                  {torchNotice}
+                </div>
+              )}
             </>
           )}
 
@@ -302,6 +361,19 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             className="px-3 py-1.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-xs font-semibold cursor-pointer"
           >
             关闭
+          </button>
+
+          <button
+            type="button"
+            disabled={!ready || Boolean(cameraError)}
+            onClick={() => void handleToggleTorch()}
+            className={`px-2.5 py-1.5 rounded-full text-[11px] font-semibold transition disabled:opacity-40 cursor-pointer ${
+              torchOn
+                ? 'bg-amber-400 text-[#1a1d1a] shadow'
+                : 'bg-white/15 hover:bg-white/25 text-white'
+            }`}
+          >
+            {torchOn ? '⚡ 闪光灯开' : '⚡ 闪光灯'}
           </button>
 
           <button
