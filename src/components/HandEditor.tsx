@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Meld,
   MeldType,
@@ -7,6 +7,11 @@ import {
   tileRank,
   tileToLabel,
 } from '../engine/types';
+import {
+  TileRect,
+  computeInsertIndexFromPoint,
+  insertTileAt,
+} from '../utils/handInsert';
 import { MahjongTile } from './MahjongTile';
 
 interface HandEditorProps {
@@ -44,8 +49,29 @@ export const HandEditor: React.FC<HandEditorProps> = ({
   const [pickerMode, setPickerMode] = useState<
     null | 'add_tile' | 'replace_tile' | { addMeld: MeldType }
   >(null);
+  const [insertIndex, setInsertIndex] = useState<number>(concealed.length);
+  const [isDraggingAdd, setIsDraggingAdd] = useState(false);
+
+  const handRowRef = useRef<HTMLDivElement>(null);
+  const lastInternalEditRef = useRef<TileId[] | null>(null);
+  const dragStateRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    didDrag: boolean;
+  } | null>(null);
 
   const expectedConcealed = 14 - melds.length * 3;
+  const effectiveInsertIndex = Math.max(0, Math.min(insertIndex, concealed.length));
+
+  // Reset insertIndex to the end whenever concealed changes externally (e.g. new photo or clear)
+  useEffect(() => {
+    if (lastInternalEditRef.current === concealed) {
+      lastInternalEditRef.current = null;
+      return;
+    }
+    setInsertIndex(concealed.length);
+  }, [concealed]);
 
   // Count total occurrences of each TileId (0..33) across concealed + melds
   const tileCounts = useMemo(() => {
@@ -56,6 +82,11 @@ export const HandEditor: React.FC<HandEditorProps> = ({
     }
     return counts;
   }, [concealed, melds]);
+
+  const emitConcealedChange = (next: TileId[], nextWin: number) => {
+    lastInternalEditRef.current = next;
+    onChangeConcealed(next, nextWin);
+  };
 
   const handleTileTap = (idx: number) => {
     if (selectedIdx === idx) {
@@ -79,14 +110,19 @@ export const HandEditor: React.FC<HandEditorProps> = ({
     } else if (selectedIdx < winIndex) {
       nextWin = winIndex - 1;
     }
+    const nextInsert =
+      selectedIdx < effectiveInsertIndex
+        ? Math.max(0, effectiveInsertIndex - 1)
+        : Math.min(effectiveInsertIndex, next.length);
+    setInsertIndex(nextInsert);
     setSelectedIdx(null);
     setPickerMode(null);
-    onChangeConcealed(next, nextWin);
+    emitConcealedChange(next, nextWin);
   };
 
   const handleSetWinTile = () => {
     if (selectedIdx === null) return;
-    onChangeConcealed(concealed, selectedIdx);
+    emitConcealedChange(concealed, selectedIdx);
     setSelectedIdx(null);
   };
 
@@ -94,7 +130,7 @@ export const HandEditor: React.FC<HandEditorProps> = ({
     if (pickerMode === 'replace_tile' && selectedIdx !== null) {
       const next = concealed.slice();
       next[selectedIdx] = tileId;
-      onChangeConcealed(next, winIndex);
+      emitConcealedChange(next, winIndex);
       setPickerMode(null);
       setSelectedIdx(null);
       return;
@@ -102,9 +138,14 @@ export const HandEditor: React.FC<HandEditorProps> = ({
 
     if (pickerMode === 'add_tile') {
       if (concealed.length >= expectedConcealed) return;
-      const next = [...concealed, tileId];
-      const nextWin = winIndex < 0 ? 0 : next.length - 1;
-      onChangeConcealed(next, nextWin);
+      const { next, nextWinIndex, nextInsertIndex } = insertTileAt(
+        concealed,
+        winIndex,
+        effectiveInsertIndex,
+        tileId
+      );
+      setInsertIndex(nextInsertIndex);
+      emitConcealedChange(next, nextWinIndex);
       if (next.length >= expectedConcealed) {
         setPickerMode(null);
       }
@@ -125,9 +166,13 @@ export const HandEditor: React.FC<HandEditorProps> = ({
       const nextMelds = [...melds, { type: mType, tiles }];
       const nextMax = 14 - nextMelds.length * 3;
       const trimmed = concealed.slice(0, nextMax);
-      const nextWin = trimmed.length === 0 ? -1 : Math.min(winIndex, trimmed.length - 1);
+      const nextWin =
+        trimmed.length === 0 ? -1 : Math.min(winIndex, trimmed.length - 1);
       onChangeMelds(nextMelds);
-      onChangeConcealed(trimmed, nextWin < 0 && trimmed.length > 0 ? trimmed.length - 1 : nextWin);
+      emitConcealedChange(
+        trimmed,
+        nextWin < 0 && trimmed.length > 0 ? trimmed.length - 1 : nextWin
+      );
       setPickerMode(null);
     }
   };
@@ -157,6 +202,130 @@ export const HandEditor: React.FC<HandEditorProps> = ({
     }
     return true;
   };
+
+  const measureTileRects = (): TileRect[] => {
+    const container = handRowRef.current;
+    if (!container) return [];
+    const nodes = container.querySelectorAll<HTMLElement>('[data-hand-tile-idx]');
+    const rects: TileRect[] = [];
+    nodes.forEach((el) => {
+      const idx = Number(el.dataset.handTileIdx);
+      if (Number.isNaN(idx)) return;
+      const r = el.getBoundingClientRect();
+      rects.push({
+        idx,
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+      });
+    });
+    return rects;
+  };
+
+  const handleAddPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    dragStateRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      didDrag: false,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture is unsupported
+    }
+  };
+
+  const handleAddPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const st = dragStateRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+    if (!st.didDrag) {
+      const dist = Math.hypot(e.clientX - st.startX, e.clientY - st.startY);
+      if (dist <= 6) return;
+      st.didDrag = true;
+      setIsDraggingAdd(true);
+      setSelectedIdx(null);
+    }
+
+    const rects = measureTileRects();
+    const nextIdx = computeInsertIndexFromPoint(
+      e.clientX,
+      e.clientY,
+      rects,
+      concealed.length
+    );
+    setInsertIndex((prev) => (prev === nextIdx ? prev : nextIdx));
+  };
+
+  const handleAddPointerEnd = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    canceled: boolean
+  ) => {
+    const st = dragStateRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+    dragStateRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore release errors
+    }
+
+    if (st.didDrag) {
+      setIsDraggingAdd(false);
+      setSelectedIdx(null);
+      setPickerMode('add_tile');
+    } else if (!canceled) {
+      setSelectedIdx(null);
+      setPickerMode((p) => (p === 'add_tile' ? null : 'add_tile'));
+    }
+  };
+
+  const renderTileNode = (tileId: TileId, idx: number) => (
+    <div key={`tile-${idx}`} data-hand-tile-idx={idx} className="inline-flex">
+      <MahjongTile
+        tileId={tileId}
+        size="md"
+        isWinTile={idx === winIndex}
+        selected={idx === selectedIdx}
+        onClick={() => handleTileTap(idx)}
+      />
+    </div>
+  );
+
+  const addButtonNode = concealed.length < expectedConcealed && (
+    <button
+      key="add-slot"
+      type="button"
+      style={{ touchAction: 'none' }}
+      onPointerDown={handleAddPointerDown}
+      onPointerMove={handleAddPointerMove}
+      onPointerUp={(e) => handleAddPointerEnd(e, false)}
+      onPointerCancel={(e) => handleAddPointerEnd(e, true)}
+      onClick={(e) => {
+        // Keyboard activation (Enter/Space) only; pointer taps handled in pointerUp
+        if (e.detail === 0) {
+          setSelectedIdx(null);
+          setPickerMode((p) => (p === 'add_tile' ? null : 'add_tile'));
+        }
+      }}
+      className={`w-11 h-[62px] rounded-[7px] border-2 border-dashed flex flex-col items-center justify-center text-xs font-semibold transition select-none shrink-0 ${
+        isDraggingAdd
+          ? 'scale-105 ring-2 ring-[#0f4c3a] border-[#0f4c3a] bg-emerald-100 text-[#0f4c3a] cursor-grabbing shadow-md'
+          : pickerMode === 'add_tile'
+            ? 'border-[#0f4c3a] bg-emerald-50 text-[#0f4c3a] cursor-grab'
+            : 'border-[#cfc7b4] text-[#6a756f] hover:border-[#0f4c3a] hover:text-[#0f4c3a] cursor-grab'
+      }`}
+    >
+      <span className="text-[10px] leading-none text-[#8d9690] tracking-tighter">
+        ⋮⋮
+      </span>
+      <span className="text-base leading-none mt-0.5">+</span>
+      <span className="text-[10px] mt-0.5 leading-none">加牌</span>
+    </button>
+  );
 
   return (
     <section className="rounded-2xl bg-white/95 shadow-sm border border-[#e6e1d3] p-3.5 space-y-3">
@@ -196,6 +365,7 @@ export const HandEditor: React.FC<HandEditorProps> = ({
               onClick={() => {
                 setSelectedIdx(null);
                 setPickerMode(null);
+                setInsertIndex(0);
                 onClearAll();
               }}
               className="text-xs text-[#7c8780] hover:text-red-600 cursor-pointer"
@@ -238,37 +408,25 @@ export const HandEditor: React.FC<HandEditorProps> = ({
         </div>
       )}
 
-      {/* Concealed hand tiles */}
-      <div className="flex flex-wrap items-center gap-1.5 min-h-[64px]">
-        {concealed.map((tileId, idx) => (
-          <MahjongTile
-            key={`${tileId}-${idx}`}
-            tileId={tileId}
-            size="md"
-            isWinTile={idx === winIndex}
-            selected={idx === selectedIdx}
-            onClick={() => handleTileTap(idx)}
-          />
-        ))}
-
-        {concealed.length < expectedConcealed && (
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedIdx(null);
-              setPickerMode((p) => (p === 'add_tile' ? null : 'add_tile'));
-            }}
-            className={`w-11 h-[62px] rounded-[7px] border-2 border-dashed flex flex-col items-center justify-center text-xs font-semibold transition cursor-pointer ${
-              pickerMode === 'add_tile'
-                ? 'border-[#0f4c3a] bg-emerald-50 text-[#0f4c3a]'
-                : 'border-[#cfc7b4] text-[#6a756f] hover:border-[#0f4c3a] hover:text-[#0f4c3a]'
-            }`}
-          >
-            <span className="text-lg leading-none">+</span>
-            <span className="text-[10px] mt-0.5">加牌</span>
-          </button>
+      {/* Concealed hand tiles with draggable + 加牌 slot */}
+      <div
+        ref={handRowRef}
+        className="flex flex-wrap items-center gap-1.5 min-h-[64px]"
+      >
+        {concealed.slice(0, effectiveInsertIndex).map((tileId, idx) =>
+          renderTileNode(tileId, idx)
+        )}
+        {addButtonNode}
+        {concealed.slice(effectiveInsertIndex).map((tileId, offset) =>
+          renderTileNode(tileId, effectiveInsertIndex + offset)
         )}
       </div>
+
+      {concealed.length < expectedConcealed && concealed.length > 0 && (
+        <p className="text-[11px] text-[#7c8780]">
+          提示：按住「+ 加牌」可拖动到中间任意位置插入缺失牌
+        </p>
+      )}
 
       {/* Selected tile quick actions */}
       {selectedIdx !== null && concealed[selectedIdx] !== undefined && (
@@ -334,7 +492,9 @@ export const HandEditor: React.FC<HandEditorProps> = ({
               </div>
             ) : (
               <span className="font-semibold text-[#2a332e]">
-                {pickerMode === 'replace_tile' ? '点选要替换成的新牌' : '点选添加到手牌'}
+                {pickerMode === 'replace_tile'
+                  ? '点选要替换成的新牌'
+                  : `点选插入到第 ${effectiveInsertIndex + 1} 位（可拖动「+ 加牌」调位置）`}
               </span>
             )}
             <button
