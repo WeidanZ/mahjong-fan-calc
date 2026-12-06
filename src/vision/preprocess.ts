@@ -173,3 +173,19 @@ export async function blobToCanvas(
 
   return { canvas, width, height, objectUrl };
 }
+
+export function createRotated180Canvas(
+  source: HTMLCanvasElement
+): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = source.width;
+  canvas.height = source.height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('浏览器不支持 Canvas 2D');
+  }
+  ctx.translate(source.width, source.height);
+  ctx.rotate(Math.PI);
+  ctx.drawImage(source, 0, 0);
+  return canvas;
+}

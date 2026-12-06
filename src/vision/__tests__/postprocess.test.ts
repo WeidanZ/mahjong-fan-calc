@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { codeToTile } from '../../engine/types';
-import { computeObjectCoverCrop } from '../guideBoxes';
+import { computeObjectCoverCrop, invertRect180 } from '../guideBoxes';
 import { YOLO_CLASS_NAMES, classIdToTileId, isFlowerClassId } from '../labels';
 import {
   Detection,
   classAgnosticNms,
   inferWinningTileIndex,
+  invertBox180,
+  mergeDualOrientationDetections,
   mergeTiledDetections,
   parseYoloOutput,
   parseYoloOutputWithFlowers,
@@ -205,5 +207,51 @@ describe('Vision Labels, Preprocess & Postprocess', () => {
     expect(taller.sh).toBeCloseTo(1350);
     expect(taller.sx).toBe(0);
     expect(taller.sy).toBeCloseTo(285);
+  });
+
+  it('inverts bounding boxes and pixel rects across 180-degree rotation cleanly', () => {
+    const box = invertBox180([10, 20, 50, 80], 400, 200);
+    expect(box).toEqual([350, 120, 390, 180]);
+    expect(invertBox180(box, 400, 200)).toEqual([10, 20, 50, 80]);
+
+    const rect = invertRect180({ x: 16, y: 18, w: 368, h: 72 }, 400, 200);
+    expect(rect).toEqual({ x: 16, y: 110, w: 368, h: 72 });
+    expect(invertRect180(rect, 400, 200)).toEqual({ x: 16, y: 18, w: 368, h: 72 });
+  });
+
+  it('merges 0° and 180° detections: picks dominant orientation, drops phantoms, recovers mixed inverted tiles', () => {
+    const box = (x: number, code: string, conf: number): Detection => ({
+      tileId: codeToTile(code),
+      className: code,
+      confidence: conf,
+      bbox: [x, 100, x + 40, 160],
+    });
+
+    // Case 1: Whole hand upside-down (180° dominates), low-conf 0° phantom at x=300 rejected
+    const res180 = mergeDualOrientationDetections(
+      [box(10, '2s', 0.61), box(300, '9s', 0.30)],
+      [box(10, '1m', 0.94), box(60, '2m', 0.95), box(110, '3m', 0.92)]
+    );
+    expect(res180.dominant).toBe('180');
+    expect(res180.detections.map((d) => d.className)).toEqual(['1m', '2m', '3m']);
+
+    // Case 2: Mixed hand (3 upright tiles at 0° + 1 misread & 1 missed upside-down tile caught at 180°)
+    const resMixed = mergeDualOrientationDetections(
+      [
+        box(10, '1p', 0.95),
+        box(60, '2p', 0.94),
+        box(110, '5s', 0.41),
+        box(210, '5p', 0.93),
+      ],
+      [box(10, '9p', 0.55), box(110, '3p', 0.91), box(160, '4p', 0.92)]
+    );
+    expect(resMixed.dominant).toBe('0');
+    expect(resMixed.detections.map((d) => d.className)).toEqual([
+      '1p',
+      '2p',
+      '3p',
+      '4p',
+      '5p',
+    ]);
   });
 });

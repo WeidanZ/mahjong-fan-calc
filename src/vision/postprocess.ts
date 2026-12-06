@@ -166,6 +166,70 @@ export function mergeTiledDetections(
   return sortDetectionsVisually(classAgnosticNms(merged, iouThreshold));
 }
 
+export function invertBox180(
+  bbox: [number, number, number, number],
+  width: number,
+  height: number
+): [number, number, number, number] {
+  return [
+    Math.max(0, width - bbox[2]),
+    Math.max(0, height - bbox[3]),
+    Math.min(width, width - bbox[0]),
+    Math.min(height, height - bbox[1]),
+  ];
+}
+
+/**
+ * Merge 0° and 180° detections (all expressed in 0° image coordinates).
+ * Picks the dominant orientation by confidence sum, suppresses low-confidence
+ * wrong-orientation phantoms, and recovers individually inverted tiles (>= 0.70 conf).
+ */
+export function mergeDualOrientationDetections(
+  dets0: Detection[],
+  dets180: Detection[],
+  iouThreshold = 0.45
+): { detections: Detection[]; dominant: '0' | '180' } {
+  const domDedup0 = classAgnosticNms(dets0, iouThreshold);
+  const domDedup180 = classAgnosticNms(dets180, iouThreshold);
+
+  const sum0 = domDedup0.reduce((s, d) => s + d.confidence, 0);
+  const sum180 = domDedup180.reduce((s, d) => s + d.confidence, 0);
+
+  const dominant: '0' | '180' = sum180 > sum0 ? '180' : '0';
+  const domList = dominant === '0' ? domDedup0 : domDedup180;
+  const altList = dominant === '0' ? domDedup180 : domDedup0;
+
+  const result = domList.slice();
+
+  for (const alt of altList) {
+    if (alt.confidence < 0.70) continue;
+
+    let bestIdx = -1;
+    let bestIou = 0;
+    for (let i = 0; i < result.length; i++) {
+      const iou = computeIoU(alt.bbox, result[i].bbox);
+      if (iou > bestIou) {
+        bestIou = iou;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIou <= 0.25) {
+      result.push(alt);
+    } else if (bestIdx >= 0) {
+      const dom = result[bestIdx];
+      if (dom.confidence < 0.65 && alt.confidence > dom.confidence + 0.18) {
+        result[bestIdx] = alt;
+      }
+    }
+  }
+
+  return {
+    detections: sortDetectionsVisually(classAgnosticNms(result, iouThreshold)),
+    dominant,
+  };
+}
+
 /**
  * Heuristic to locate the winning tile index in visually sorted detections.
  */

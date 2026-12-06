@@ -43,6 +43,19 @@ export function boxToPixelRect(
   };
 }
 
+export function invertRect180(
+  rect: PixelRect,
+  width: number,
+  height: number
+): PixelRect {
+  return {
+    x: Math.max(0, width - (rect.x + rect.w)),
+    y: Math.max(0, height - (rect.y + rect.h)),
+    w: rect.w,
+    h: rect.h,
+  };
+}
+
 /**
  * Compute the exact source crop { sx, sy, sw, sh } that CSS `object-fit: cover`
  * displays when rendering a (srcW x srcH) video inside a (dstW x dstH) viewport.

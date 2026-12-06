@@ -6,6 +6,7 @@ import {
   NormalizedBox,
   PixelRect,
   boxToPixelRect,
+  invertRect180,
 } from './guideBoxes';
 import { parseDetectedMelds } from './meldParser';
 import {
@@ -13,6 +14,8 @@ import {
   FlowerDetection,
   classAgnosticNms,
   inferWinningTileIndex,
+  invertBox180,
+  mergeDualOrientationDetections,
   parseYoloOutputWithFlowers,
   sortDetectionsVisually,
 } from './postprocess';
@@ -20,6 +23,7 @@ import {
   MODEL_INPUT_SIZE,
   blobToCanvas,
   canvasRegionToYoloTensor,
+  createRotated180Canvas,
 } from './preprocess';
 
 export interface DetectionResult {
@@ -212,7 +216,9 @@ function decodeRunToFullCoords(
     iouThreshold: 0.45,
   });
 
-  const translate = (b: [number, number, number, number]): [number, number, number, number] => [
+  const translate = (
+    b: [number, number, number, number]
+  ): [number, number, number, number] => [
     b[0] + run.offsetX,
     b[1] + run.offsetY,
     b[2] + run.offsetX,
@@ -222,6 +228,25 @@ function decodeRunToFullCoords(
   return {
     tiles: parsed.tiles.map((d) => ({ ...d, bbox: translate(d.bbox) })),
     flowers: parsed.flowers.map((f) => ({ ...f, bbox: translate(f.bbox) })),
+  };
+}
+
+function decodeRunToFullCoords180(
+  run: RawInferenceRun,
+  canvasW: number,
+  canvasH: number,
+  confThreshold: number
+): { tiles: Detection[]; flowers: FlowerDetection[] } {
+  const decoded = decodeRunToFullCoords(run, confThreshold);
+  return {
+    tiles: decoded.tiles.map((d) => ({
+      ...d,
+      bbox: invertBox180(d.bbox, canvasW, canvasH),
+    })),
+    flowers: decoded.flowers.map((f) => ({
+      ...f,
+      bbox: invertBox180(f.bbox, canvasW, canvasH),
+    })),
   };
 }
 
@@ -242,9 +267,8 @@ function padRect(rect: PixelRect, canvasW: number, canvasH: number): PixelRect {
 
 /**
  * Guided two-zone recognition from an upright landscape canvas captured in CameraModal:
- * Pass 1: Full-frame inference (keeps tiles at natural YOLO trained scale).
- * Pass 2: Un-sliced guide-box refinement for top melds row & bottom hand row.
- * Merges both passes via class-agnostic NMS for highest accuracy.
+ * Pass 1: Full-frame inference in both 0° and 180° (supports upright, upside-down, and mixed tiles).
+ * Pass 2: Un-sliced guide-box refinement per zone on its dominant orientation (plus opposite orientation if needed).
  */
 export async function detectGuidedMahjongCanvas(
   canvas: HTMLCanvasElement,
@@ -254,72 +278,149 @@ export async function detectGuidedMahjongCanvas(
   const session = await getOrLoadSession(onProgress);
   const w = canvas.width;
   const h = canvas.height;
+  const canvas180 = createRotated180Canvas(canvas);
 
-  const meldsRect = boxToPixelRect(MELDS_GUIDE_BOX, w, h);
-  const handRect = boxToPixelRect(HAND_GUIDE_BOX, w, h);
+  const meldsRect = padRect(boxToPixelRect(MELDS_GUIDE_BOX, w, h), w, h);
+  const handRect = padRect(boxToPixelRect(HAND_GUIDE_BOX, w, h), w, h);
   const splitY =
     (((MELDS_GUIDE_BOX.y + MELDS_GUIDE_BOX.h) + HAND_GUIDE_BOX.y) / 2) * h;
 
-  // Pass 1: Full frame
-  const fullRun = await runCropInference(session, canvas, {
+  // Pass 1: Full frame at 0° and 180°
+  const fullRun0 = await runCropInference(session, canvas, { x: 0, y: 0, w, h });
+  const fullRun180 = await runCropInference(session, canvas180, {
     x: 0,
     y: 0,
     w,
     h,
   });
-  const fullDecoded = decodeRunToFullCoords(fullRun, 0.28);
 
-  const p1Melds = fullDecoded.tiles.filter(
+  const full0 = decodeRunToFullCoords(fullRun0, 0.28);
+  const full180 = decodeRunToFullCoords180(fullRun180, w, h, 0.28);
+
+  const p1Melds0 = full0.tiles.filter((d) => (d.bbox[1] + d.bbox[3]) / 2 < splitY);
+  const p1Melds180 = full180.tiles.filter(
     (d) => (d.bbox[1] + d.bbox[3]) / 2 < splitY
   );
-  const p1Hand = fullDecoded.tiles.filter(
+  const p1Hand0 = full0.tiles.filter((d) => (d.bbox[1] + d.bbox[3]) / 2 >= splitY);
+  const p1Hand180 = full180.tiles.filter(
     (d) => (d.bbox[1] + d.bbox[3]) / 2 >= splitY
   );
 
-  // Pass 2a: Un-sliced top melds guide box refinement
-  const meldsRun = await runCropInference(
-    session,
-    canvas,
-    padRect(meldsRect, w, h)
+  const { dominant: meldsDominant } = mergeDualOrientationDetections(
+    p1Melds0,
+    p1Melds180
   );
-  const meldsDecoded = decodeRunToFullCoords(meldsRun, 0.30);
-  const p2Melds = meldsDecoded.tiles.filter(
+  const { dominant: handDominant } = mergeDualOrientationDetections(
+    p1Hand0,
+    p1Hand180
+  );
+
+  // Pass 2a: Un-sliced top melds guide box refinement on its dominant orientation
+  const meldsRun =
+    meldsDominant === '0'
+      ? await runCropInference(session, canvas, meldsRect)
+      : await runCropInference(session, canvas180, invertRect180(meldsRect, w, h));
+
+  const p2MeldsDecoded =
+    meldsDominant === '0'
+      ? decodeRunToFullCoords(meldsRun, 0.30)
+      : decodeRunToFullCoords180(meldsRun, w, h, 0.30);
+  const p2Melds = p2MeldsDecoded.tiles.filter(
     (d) => (d.bbox[1] + d.bbox[3]) / 2 < splitY
   );
 
-  const meldDetections = sortDetectionsVisually(
-    classAgnosticNms([...p1Melds, ...p2Melds], 0.45)
+  const allMelds0 = meldsDominant === '0' ? [...p1Melds0, ...p2Melds] : p1Melds0;
+  const allMelds180 =
+    meldsDominant === '180' ? [...p1Melds180, ...p2Melds] : p1Melds180;
+
+  const { detections: meldDetections } = mergeDualOrientationDetections(
+    allMelds0,
+    allMelds180
   );
   const { melds: suggestedMelds, ungroupedTiles } =
     parseDetectedMelds(meldDetections);
 
-  // Pass 2b: Un-sliced bottom hand guide box refinement
-  const handRun = await runCropInference(
-    session,
-    canvas,
-    padRect(handRect, w, h)
-  );
-  const handDecoded = decodeRunToFullCoords(handRun, 0.28);
-  const p2Hand = handDecoded.tiles.filter(
+  // Pass 2b: Un-sliced bottom hand guide box refinement on its dominant orientation
+  const handRunDom =
+    handDominant === '0'
+      ? await runCropInference(session, canvas, handRect)
+      : await runCropInference(session, canvas180, invertRect180(handRect, w, h));
+
+  const p2HandDomDecoded =
+    handDominant === '0'
+      ? decodeRunToFullCoords(handRunDom, 0.28)
+      : decodeRunToFullCoords180(handRunDom, w, h, 0.28);
+  const p2HandDom = p2HandDomDecoded.tiles.filter(
     (d) => (d.bbox[1] + d.bbox[3]) / 2 >= splitY
   );
 
-  const expectedConcealed = Math.max(2, 14 - suggestedMelds.length * 3);
-  let mergedHand = sortDetectionsVisually(
-    classAgnosticNms([...p1Hand, ...p2Hand], 0.45)
-  );
+  let allHand0 = handDominant === '0' ? [...p1Hand0, ...p2HandDom] : p1Hand0;
+  let allHand180 =
+    handDominant === '180' ? [...p1Hand180, ...p2HandDom] : p1Hand180;
 
-  // If still fewer than expected concealed tiles, decode cached runs at 0.20 without extra inference
+  let mergedHandResult = mergeDualOrientationDetections(allHand0, allHand180);
+  const expectedConcealed = Math.max(2, 14 - suggestedMelds.length * 3);
+
+  // If missing tiles or low-confidence detections exist, also run opposite orientation on hand box
+  let handRunAlt: RawInferenceRun | null = null;
+  let p2HandAltFlowers: FlowerDetection[] = [];
+  if (
+    mergedHandResult.detections.length < expectedConcealed ||
+    mergedHandResult.detections.some((d) => d.confidence < 0.65)
+  ) {
+    handRunAlt =
+      handDominant === '0'
+        ? await runCropInference(session, canvas180, invertRect180(handRect, w, h))
+        : await runCropInference(session, canvas, handRect);
+    const p2HandAltDecoded =
+      handDominant === '0'
+        ? decodeRunToFullCoords180(handRunAlt, w, h, 0.28)
+        : decodeRunToFullCoords(handRunAlt, 0.28);
+    p2HandAltFlowers = p2HandAltDecoded.flowers;
+    const p2HandAlt = p2HandAltDecoded.tiles.filter(
+      (d) => (d.bbox[1] + d.bbox[3]) / 2 >= splitY
+    );
+    if (handDominant === '0') {
+      allHand180 = [...allHand180, ...p2HandAlt];
+    } else {
+      allHand0 = [...allHand0, ...p2HandAlt];
+    }
+    mergedHandResult = mergeDualOrientationDetections(allHand0, allHand180);
+  }
+
+  let mergedHand = mergedHandResult.detections;
+
+  // Low-threshold (0.20) fallback on cached runs if still fewer than expected concealed tiles
   if (mergedHand.length < expectedConcealed) {
-    const lowP1 = decodeRunToFullCoords(fullRun, 0.20).tiles.filter(
-      (d) => (d.bbox[1] + d.bbox[3]) / 2 >= splitY
-    );
-    const lowP2 = decodeRunToFullCoords(handRun, 0.20).tiles.filter(
-      (d) => (d.bbox[1] + d.bbox[3]) / 2 >= splitY
-    );
-    mergedHand = sortDetectionsVisually(
-      classAgnosticNms([...lowP1, ...lowP2], 0.45)
-    );
+    const low0 = [
+      ...decodeRunToFullCoords(fullRun0, 0.20).tiles.filter(
+        (d) => (d.bbox[1] + d.bbox[3]) / 2 >= splitY
+      ),
+      ...(handDominant === '0'
+        ? decodeRunToFullCoords(handRunDom, 0.20).tiles.filter(
+            (d) => (d.bbox[1] + d.bbox[3]) / 2 >= splitY
+          )
+        : handRunAlt
+          ? decodeRunToFullCoords(handRunAlt, 0.20).tiles.filter(
+              (d) => (d.bbox[1] + d.bbox[3]) / 2 >= splitY
+            )
+          : []),
+    ];
+    const low180 = [
+      ...decodeRunToFullCoords180(fullRun180, w, h, 0.20).tiles.filter(
+        (d) => (d.bbox[1] + d.bbox[3]) / 2 >= splitY
+      ),
+      ...(handDominant === '180'
+        ? decodeRunToFullCoords180(handRunDom, w, h, 0.20).tiles.filter(
+            (d) => (d.bbox[1] + d.bbox[3]) / 2 >= splitY
+          )
+        : handRunAlt
+          ? decodeRunToFullCoords180(handRunAlt, w, h, 0.20).tiles.filter(
+              (d) => (d.bbox[1] + d.bbox[3]) / 2 >= splitY
+            )
+          : []),
+    ];
+    mergedHand = mergeDualOrientationDetections(low0, low180).detections;
   }
 
   const handDetections =
@@ -332,10 +433,13 @@ export async function detectGuidedMahjongCanvas(
         )
       : mergedHand;
 
-  const mergedFlowers = classAgnosticNms(
-    [...fullDecoded.flowers, ...meldsDecoded.flowers, ...handDecoded.flowers],
-    0.45
-  );
+  const domFlowers = [
+    ...(handDominant === '0' ? full0.flowers : full180.flowers),
+    ...p2MeldsDecoded.flowers,
+    ...p2HandDomDecoded.flowers,
+    ...p2HandAltFlowers.filter((f) => f.confidence >= 0.70),
+  ];
+  const mergedFlowers = classAgnosticNms(domFlowers, 0.45);
   const detectedFlowerCount = Math.min(8, mergedFlowers.length);
 
   const suggestedHand = handDetections.map((d) => d.tileId);
@@ -361,7 +465,7 @@ export async function detectGuidedMahjongCanvas(
 }
 
 /**
- * General photo recognition for album uploads (full-frame pass without over-zooming).
+ * General photo recognition for album uploads (full-frame 0° + 180° dual-orientation).
  */
 export async function detectMahjongTiles(
   imageFile: Blob,
@@ -369,28 +473,42 @@ export async function detectMahjongTiles(
 ): Promise<DetectionResult> {
   const session = await getOrLoadSession(onProgress);
   const { canvas, width, height, objectUrl } = await blobToCanvas(imageFile);
+  const canvas180 = createRotated180Canvas(canvas);
 
-  const run = await runCropInference(session, canvas, {
+  const run0 = await runCropInference(session, canvas, {
+    x: 0,
+    y: 0,
+    w: width,
+    h: height,
+  });
+  const run180 = await runCropInference(session, canvas180, {
     x: 0,
     y: 0,
     w: width,
     h: height,
   });
 
-  let decoded = decodeRunToFullCoords(run, 0.30);
-  if (decoded.tiles.length < 14) {
-    decoded = decodeRunToFullCoords(run, 0.20);
+  let dec0 = decodeRunToFullCoords(run0, 0.30);
+  let dec180 = decodeRunToFullCoords180(run180, width, height, 0.30);
+  let merged = mergeDualOrientationDetections(dec0.tiles, dec180.tiles);
+
+  if (merged.detections.length < 14) {
+    dec0 = decodeRunToFullCoords(run0, 0.20);
+    dec180 = decodeRunToFullCoords180(run180, width, height, 0.20);
+    merged = mergeDualOrientationDetections(dec0.tiles, dec180.tiles);
   }
 
   const handDetections =
-    decoded.tiles.length > 14
+    merged.detections.length > 14
       ? sortDetectionsVisually(
-          decoded.tiles
+          merged.detections
             .slice()
             .sort((a, b) => b.confidence - a.confidence)
             .slice(0, 14)
         )
-      : decoded.tiles;
+      : merged.detections;
+
+  const flowers = merged.dominant === '0' ? dec0.flowers : dec180.flowers;
 
   return {
     detections: handDetections,
@@ -403,6 +521,6 @@ export async function detectMahjongTiles(
     ungroupedMeldCount: 0,
     suggestedHand: handDetections.map((d) => d.tileId),
     suggestedWinIndex: inferWinningTileIndex(handDetections),
-    detectedFlowerCount: Math.min(8, decoded.flowers.length),
+    detectedFlowerCount: Math.min(8, flowers.length),
   };
 }
